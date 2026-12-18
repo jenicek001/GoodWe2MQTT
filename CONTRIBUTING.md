@@ -8,7 +8,7 @@ GoodWe2MQTT is an asynchronous Python daemon that bridges GoodWe inverters with 
 
 ```mermaid
 graph TD
-    Inverter[GoodWe Inverter] -- "UDP (goodwe lib)" --> Daemon[Goodwe2MQTT Daemon]
+    Inverter[GoodWe Inverter] -- "UDP 8899 or Modbus TCP 502 (goodwe lib)" --> Daemon[Goodwe2MQTT Daemon]
     Daemon -- "Publish: Runtime Data" --> Broker[MQTT Broker]
     Daemon -- "Publish: Heartbeat" --> Broker
     Broker -- "Subscribe: Control Commands" --> Daemon

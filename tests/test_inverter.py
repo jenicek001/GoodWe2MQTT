@@ -34,7 +34,9 @@ async def test_connect_inverter():
         result = await gw.connect_inverter()
         
         assert result == mock_inverter
-        mock_connect.assert_called_once_with(host="1.2.3.4", family='ET')
+        mock_connect.assert_called_once_with(
+            host="1.2.3.4", port=8899, family="ET", timeout=1.0, retries=3,
+        )
 
 @pytest.mark.asyncio
 async def test_read_runtime_data_success():

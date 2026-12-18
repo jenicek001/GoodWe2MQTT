@@ -20,6 +20,7 @@ import os
 import re
 from logger import log
 from goodwe.inverter import OperationMode, EMSMode
+from goodwe.const import GOODWE_TCP_PORT, GOODWE_UDP_PORT
 import sec1000s_protocol
 import device_status
 
@@ -111,7 +112,8 @@ def override_config_from_env(config: Dict[str, Any], prefix: str = "G2M") -> Non
 def override_inverters_from_env(config: Dict[str, Any], prefix: str = "G2M") -> None:
     """Overrides inverter list from indexed environment variables."""
     inverter_pattern = re.compile(
-        rf"^{re.escape(prefix)}_GOODWE_INVERTERS_(\d+)_(SERIAL_NUMBER|IP_ADDRESS)$"
+        rf"^{re.escape(prefix)}_GOODWE_INVERTERS_(\d+)"
+        r"_(SERIAL_NUMBER|IP_ADDRESS|PROTOCOL|PORT|TIMEOUT|RETRIES|KEEP_ALIVE)$"
     )
     inverters = config["goodwe"]["inverters"]
 
@@ -127,6 +129,78 @@ def override_inverters_from_env(config: Dict[str, Any], prefix: str = "G2M") -> 
             inverters.append({"serial_number": "", "ip_address": ""})
 
         inverters[index][field_name] = env_val
+
+# The two ways to reach an inverter. goodwe chooses the protocol from the port alone
+# (8899 means UDP, anything else Modbus TCP), so each protocol is pinned to its port.
+#   udp: the first-generation WiFi/LAN sticks (AA55 and Modbus RTU over UDP 8899)
+#   tcp: the WiFi/LAN Kit-20 (Modbus TCP 502; "Modbus TCP" enabled on the stick in SolarGo)
+# There is deliberately no "auto": a configured inverter is reached one way only, so a
+# failure is reported as a failure instead of being hidden by a fallback to the other way.
+INVERTER_TRANSPORT_DEFAULTS: Dict[str, Dict[str, Any]] = {
+    "udp": {"port": GOODWE_UDP_PORT, "timeout": 1.0, "retries": 3, "keep_alive": False},
+    "tcp": {"port": GOODWE_TCP_PORT, "timeout": 1.0, "retries": 3, "keep_alive": True},
+}
+_TRUE = ('true', '1', 'yes', 'on')
+_FALSE = ('false', '0', 'no', 'off')
+
+
+def resolve_inverter_transport(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Turns an inverter's configured transport fields into validated connection settings.
+
+    Args:
+        raw: The inverter's configuration; reads protocol, port, timeout, retries and
+            keep_alive (strings from the environment or already typed values). An unset
+            protocol means UDP, the behaviour before the protocol became configurable.
+
+    Returns:
+        {"protocol", "port", "timeout", "retries", "keep_alive"}.
+
+    Raises:
+        ValueError: when a field is not valid.
+    """
+    protocol = str(raw.get("protocol") or "udp").strip().lower()
+    if protocol not in INVERTER_TRANSPORT_DEFAULTS:
+        raise ValueError(f"protocol must be 'udp' or 'tcp', not {raw.get('protocol')!r}")
+    t = dict(INVERTER_TRANSPORT_DEFAULTS[protocol], protocol=protocol)
+
+    if raw.get("port") not in (None, ""):
+        try:
+            t["port"] = int(raw["port"])
+        except (TypeError, ValueError):
+            raise ValueError(f"port must be a number, not {raw['port']!r}") from None
+        if not 1 <= t["port"] <= 65535:
+            raise ValueError(f"port {t['port']} is out of range")
+    if protocol == "udp" and t["port"] != GOODWE_UDP_PORT:
+        raise ValueError(f"protocol udp works only on port {GOODWE_UDP_PORT}")
+    if protocol == "tcp" and t["port"] == GOODWE_UDP_PORT:
+        raise ValueError(f"protocol tcp cannot use port {GOODWE_UDP_PORT}, the UDP port")
+
+    if raw.get("timeout") not in (None, ""):
+        try:
+            t["timeout"] = float(raw["timeout"])
+        except (TypeError, ValueError):
+            raise ValueError(f"timeout must be a number, not {raw['timeout']!r}") from None
+        if t["timeout"] <= 0:
+            raise ValueError("timeout must be above 0 seconds")
+    if raw.get("retries") not in (None, ""):
+        try:
+            t["retries"] = int(raw["retries"])
+        except (TypeError, ValueError):
+            raise ValueError(f"retries must be a whole number, not {raw['retries']!r}") from None
+        if t["retries"] < 0:
+            raise ValueError("retries cannot be negative")
+    if raw.get("keep_alive") not in (None, ""):
+        value = raw["keep_alive"]
+        if isinstance(value, bool):
+            t["keep_alive"] = value
+        elif str(value).strip().lower() in _TRUE:
+            t["keep_alive"] = True
+        elif str(value).strip().lower() in _FALSE:
+            t["keep_alive"] = False
+        else:
+            raise ValueError(f"keep_alive must be true or false, not {value!r}")
+    return t
+
 
 def override_sec1000s_from_env(config: Dict[str, Any], prefix: str = "G2M") -> None:
     """Overrides SEC1000S device list from indexed environment variables."""
@@ -229,6 +303,7 @@ class Goodwe_MQTT:
         mqtt_fast_runtime_data_interval_seconds: int,
         mqtt_grid_export_limit_topic_postfix: str,
         ha_discovery_prefix: str = "homeassistant",
+        transport: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Initializes the Goodwe_MQTT instance.
 
@@ -246,9 +321,12 @@ class Goodwe_MQTT:
             mqtt_fast_runtime_data_topic_postfix: Postfix for fast runtime data.
             mqtt_fast_runtime_data_interval_seconds: Polling interval for fast data.
             mqtt_grid_export_limit_topic_postfix: Postfix for export limit topic.
+            transport: How to reach the inverter (see resolve_inverter_transport);
+                None means UDP on 8899.
         """
         self.serial_number = serial_number
         self.ip_address = ip_address
+        self.transport = resolve_inverter_transport(transport or {})
         self.ha_discovery_prefix = ha_discovery_prefix
         self.last_read_ok: Optional[float] = None             # monotonic time of the last good runtime read
         self._confirm_tasks: Dict[str, "asyncio.Task"] = {}   # setting -> its pending confirmation
@@ -337,7 +415,10 @@ class Goodwe_MQTT:
         interval_fast = int(self.mqtt_fast_runtime_data_interval_seconds.total_seconds())
         return (
             f"Goodwe_MQTT {self.serial_number} init\n"
-            f"  inverter:  ip={self.ip_address}\n"
+            f"  inverter:  ip={self.ip_address} "
+            f"transport={self.transport['protocol']}:{self.transport['port']} "
+            f"timeout={self.transport['timeout']}s retries={self.transport['retries']} "
+            f"keep_alive={self.transport['keep_alive']}\n"
             f"  broker:    ip={self.mqtt_broker_ip} port={self.mqtt_broker_port} user={self.mqtt_username}\n"
             f"  intervals: runtime_data={interval_rt}s  fast_runtime_data={interval_fast}s\n"
             f"  topics:    control={self.mqtt_control_topic}\n"
@@ -386,15 +467,27 @@ class Goodwe_MQTT:
         Returns:
             The inverter object if connection is successful, None otherwise.
         """
-        log.info(f'Connecting to inverter {self.serial_number} at {self.ip_address}')
+        t = self.transport
+        log.info(
+            f'Connecting to inverter {self.serial_number} at {self.ip_address} '
+            f'over {t["protocol"]} port {t["port"]}'
+        )
         start_time = time.time()
         try:
-            self.inverter = await goodwe.connect(host=self.ip_address, family='ET')
+            # family is given, so goodwe does not run discovery: one protocol, no fallback.
+            self.inverter = await goodwe.connect(
+                host=self.ip_address, port=t["port"], family='ET',
+                timeout=t["timeout"], retries=t["retries"],
+            )
+            self.inverter.set_keep_alive(t["keep_alive"])
             connection_time = time.time() - start_time
             log.info(f'Connected to inverter {self.serial_number} in {connection_time} seconds')
             return self.inverter
         except Exception as e:
-            log.error(f'Failed to connect to inverter {self.serial_number} at {self.ip_address}: {e}')
+            log.error(
+                f'Failed to connect to inverter {self.serial_number} at {self.ip_address} '
+                f'over {t["protocol"]} port {t["port"]}: {e}'
+            )
             self.inverter = None
             return None
 
@@ -1500,6 +1593,7 @@ async def main(config: Dict[str, Any]) -> None:
             mqtt_fast_runtime_data_interval_seconds=config["mqtt"]["fast_runtime_data_interval_seconds"],
             mqtt_grid_export_limit_topic_postfix=config["mqtt"]["grid_export_limit_topic_postfix"],
             ha_discovery_prefix=config["mqtt"]["ha_discovery_prefix"],
+            transport=inverter_config.get("transport"),
         )
 
         await inv.connect_inverter()
@@ -1580,6 +1674,11 @@ def read_config(file_path: str) -> Dict[str, Any]:
                     "Each inverter must define both serial_number and ip_address "
                     "via G2M_GOODWE_INVERTERS_<index>_* environment variables."
                 )
+                sys.exit(1)
+            try:
+                inverter["transport"] = resolve_inverter_transport(inverter)
+            except ValueError as e:
+                log.error(f'Inverter {inverter["serial_number"]}: {e}')
                 sys.exit(1)
 
         return config
