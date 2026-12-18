@@ -155,8 +155,31 @@ Configuration is provided via environment variables using the `G2M_<SECTION>_<KE
 ### Inverter Overrides
 
 For lists like inverters, use the index:
-- `G2M_GOODWE_INVERTERS_0_IP_ADDRESS`
-- `G2M_GOODWE_INVERTERS_0_SERIAL_NUMBER`
+- `G2M_GOODWE_INVERTERS_0_IP_ADDRESS` (required)
+- `G2M_GOODWE_INVERTERS_0_SERIAL_NUMBER` (required)
+- `G2M_GOODWE_INVERTERS_0_PROTOCOL`: `udp` or `tcp` (default `udp`)
+- `G2M_GOODWE_INVERTERS_0_PORT`: default 8899 for `udp` (the only port it accepts) and 502 for `tcp`
+- `G2M_GOODWE_INVERTERS_0_TIMEOUT`: seconds per request (default 1)
+- `G2M_GOODWE_INVERTERS_0_RETRIES`: default 3
+- `G2M_GOODWE_INVERTERS_0_KEEP_ALIVE`: `true` / `false` (default false for `udp`, true for `tcp`)
+
+### Choosing the protocol
+
+Each inverter is reached one way only, the way its configuration names; there is no automatic
+detection and no fallback, so a failure shows as a failure in the log instead of a slow, silent
+switch to the other protocol.
+
+| Stick on the inverter | How you recognise it | `PROTOCOL` |
+|---|---|---|
+| First-generation WiFi/LAN stick | Its own Wi-Fi hotspot `Solar-WiFi...` | `udp` (UDP 8899) |
+| WiFi/LAN Kit-20 | Bluetooth `WLA-...` / `WFA-...` in SolarGo, no hotspot | `tcp` (Modbus TCP 502) |
+
+For the Kit-20, switch **Modbus TCP** on in SolarGo (over Bluetooth): Communication Configuration ->
+Privacy and Security. It is off by default, and the Kit-20 does not answer plain UDP. Over `tcp` the
+connection is kept open (`KEEP_ALIVE` true) and reopened after a failed request; if reads time out,
+raise `TIMEOUT` to 3.
+
+The start-up log line `inverter: ip=... transport=tcp:502 ...` shows what each inverter uses.
 
 ## Security
 

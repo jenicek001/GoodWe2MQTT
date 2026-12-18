@@ -8,8 +8,8 @@ flowchart LR
         Logs["logs volume"]
     end
 
-    Inv1["GoodWe Inverter #1"] -->|UDP via goodwe lib| App
-    InvN["GoodWe Inverter #N"] -->|UDP via goodwe lib| App
+    Inv1["GoodWe Inverter #1"] -->|UDP 8899 or Modbus TCP 502 via goodwe lib| App
+    InvN["GoodWe Inverter #N"] -->|UDP 8899 or Modbus TCP 502 via goodwe lib| App
     App -->|publish runtime/status| MQTT["MQTT Broker"]
     MQTT -->|control/set topics| App
     App --> Logs
