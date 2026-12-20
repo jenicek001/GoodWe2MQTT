@@ -236,6 +236,11 @@ where `<serial_number>` is set via `G2M_SEC1000S_<N>_SERIAL_NUMBER`.
 | Set grid export limit | `{"set_grid_export_limit_watts": 1000}` |
 | Get grid export limit | `{"get_grid_export_limit_watts": 1}` |
 
+A set reads the device first. When it already holds the requested limit in VALUE mode (`control_mode` 3), nothing is
+written and the read-back is published on `.../grid_export_limit`: the limit is a persistent setting of the SEC1000S,
+the same one an installer makes in ProMate, with no timeout, so it never needs re-sending. Otherwise the limit is
+written (cmd 0x42), VALUE mode armed (cmd 0x40) and the result verified by a read-back.
+
 **Examples:**
 
 ```bash

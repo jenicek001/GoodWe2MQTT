@@ -121,7 +121,7 @@ async def test_contractual_ceiling_clamps_silently():
         return True
 
     with patch("sec1000s_protocol.get_grid_export_limit", new_callable=AsyncMock, side_effect=[
-        {"total_capacity_watts": 10000, "grid_export_limit_watts": 9000, "control_mode": 3},
+        {"total_capacity_watts": 10000, "grid_export_limit_watts": 5000, "control_mode": 3},
         {"total_capacity_watts": 10000, "grid_export_limit_watts": 9000, "control_mode": 3},
     ]), \
          patch("sec1000s_protocol.enable_value_mode", new_callable=AsyncMock, return_value=True), \
@@ -147,7 +147,7 @@ async def test_exact_ceiling_passes():
         return True
 
     with patch("sec1000s_protocol.get_grid_export_limit", new_callable=AsyncMock, side_effect=[
-        {"total_capacity_watts": 10000, "grid_export_limit_watts": 9000, "control_mode": 3},
+        {"total_capacity_watts": 10000, "grid_export_limit_watts": 5000, "control_mode": 3},
         {"total_capacity_watts": 10000, "grid_export_limit_watts": 9000, "control_mode": 3},
     ]), \
          patch("sec1000s_protocol.enable_value_mode", new_callable=AsyncMock, return_value=True), \
@@ -205,6 +205,48 @@ async def test_set_export_limit_within_tolerance():
     mock_pub.assert_awaited_once()
     payload = mock_pub.call_args[0][1]
     assert "error" not in payload
+
+
+# ---------------------------------------------------------------------------
+# set_grid_export_limit_with_verify — a value the device holds is not written (EMS REQ-087)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_limit_the_device_holds_in_value_mode_is_not_written():
+    """The limit is a persistent setting: when the device reads back the requested value in VALUE mode, nothing is
+    written and the read-back is published."""
+    sec = make_sec()
+    with patch("sec1000s_protocol.get_grid_export_limit", new_callable=AsyncMock, return_value=
+               {"total_capacity_watts": 10000, "grid_export_limit_watts": 3000, "control_mode": 3}), \
+         patch("sec1000s_protocol.enable_value_mode", new_callable=AsyncMock, return_value=True) as mock_arm, \
+         patch("sec1000s_protocol.set_grid_export_limit", new_callable=AsyncMock, return_value=True) as mock_set, \
+         patch.object(sec, "send_mqtt_response", new_callable=AsyncMock) as mock_pub, \
+         patch("asyncio.sleep", new_callable=AsyncMock):
+        await sec.set_grid_export_limit_with_verify(3000)
+
+    mock_set.assert_not_awaited()
+    mock_arm.assert_not_awaited()
+    topic, payload = mock_pub.call_args[0]
+    assert topic == sec.grid_export_limit_topic
+    assert payload["grid_export_limit_watts"] == 3000 and "error" not in payload
+
+
+@pytest.mark.asyncio
+async def test_the_same_value_outside_value_mode_is_written():
+    """The value alone is not enough: outside VALUE mode the device does not enforce it, so it is written and armed."""
+    sec = make_sec()
+    with patch("sec1000s_protocol.get_grid_export_limit", new_callable=AsyncMock, side_effect=[
+        {"total_capacity_watts": 10000, "grid_export_limit_watts": 3000, "control_mode": 0},
+        {"total_capacity_watts": 10000, "grid_export_limit_watts": 3000, "control_mode": 3},
+    ]), \
+         patch("sec1000s_protocol.enable_value_mode", new_callable=AsyncMock, return_value=True) as mock_arm, \
+         patch("sec1000s_protocol.set_grid_export_limit", new_callable=AsyncMock, return_value=True) as mock_set, \
+         patch.object(sec, "send_mqtt_response", new_callable=AsyncMock), \
+         patch("asyncio.sleep", new_callable=AsyncMock):
+        await sec.set_grid_export_limit_with_verify(3000)
+
+    mock_set.assert_awaited_once()
+    mock_arm.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------

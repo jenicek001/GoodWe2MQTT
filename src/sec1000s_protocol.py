@@ -26,6 +26,7 @@ from typing import Any, Dict
 
 _DEFAULT_PORT: int = 1234
 _DEFAULT_TIMEOUT: float = 10.0
+CONTROL_MODE_VALUE: int = 3          # control_mode of cmd 0x43: 0=off, 1=DRED, 2=RCR, 3=VALUE
 
 
 # ---------------------------------------------------------------------------
