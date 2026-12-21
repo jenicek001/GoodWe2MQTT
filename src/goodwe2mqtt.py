@@ -1429,7 +1429,8 @@ class SEC1000S_MQTT:
         Steps:
           1. Reject if ``limit_w < min_limit_w`` (safety floor).
           2. Clamp silently to ``effective_ceiling_w`` if above ceiling.
-          3. Read current total_capacity from device.
+          3. Read the device: when it holds the limit in VALUE mode already, write nothing and publish the read-back
+             (the limit is a persistent setting with no timeout; SmartHomeDesign-EMS REQ-087).
           4. Call ``set_grid_export_limit`` then ``enable_value_mode`` to activate.
           5. Readback after delay; retry up to ``set_verify_retries`` times.
         """
@@ -1463,6 +1464,15 @@ class SEC1000S_MQTT:
                 current = await sec1000s_protocol.get_grid_export_limit(
                     self.host, self.port, self.timeout
                 )
+                if (current.get("grid_export_limit_watts") == limit_w
+                        and current.get("control_mode") == sec1000s_protocol.CONTROL_MODE_VALUE):
+                    log.info(
+                        f"sec1000s {self.serial_number} holds {limit_w}W in VALUE mode already: not written"
+                    )
+                    current["effective_ceiling_watts"] = self.effective_ceiling_w
+                    current["last_seen"] = get_timezone_aware_local_time().isoformat()
+                    await self.send_mqtt_response(self.grid_export_limit_topic, current)
+                    return
                 total_capacity_w = current.get("total_capacity_watts", 0)
                 if total_capacity_w <= 0:
                     log.warning(
