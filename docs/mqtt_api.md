@@ -129,6 +129,12 @@ not pass such names through.)
 tenths of an amp (e.g. 18.5 A), so decimals are accepted and rounded to 0.1 A; the watt settings
 take whole numbers.
 
+The two current limits are saved to the inverter's flash (GoodWe's hybrid Modbus map, registers 45353 and 45355), so
+a repeated value is not written again: when the last write since the daemon's start was the same value, the register
+is read, and if it still holds the value only the state is published. A client may therefore repeat a limit as often as
+it likes. The value is written when the register holds another one or cannot be read, and always after the daemon's
+start, after another value and after a failed write, because the register can read the previous value for minutes.
+
 > **A current limit read back is the *effective* limit, not the configured one.** The inverter caps
 > it with what the battery's BMS allows: a battery that accepts at most 18.5 A reads 18.5 A after
 > 25 A is written, and the value falls to 0 A as the battery approaches its discharge safety limit.

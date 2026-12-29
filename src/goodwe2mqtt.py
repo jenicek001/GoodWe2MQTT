@@ -330,6 +330,7 @@ class Goodwe_MQTT:
         self.ha_discovery_prefix = ha_discovery_prefix
         self.last_read_ok: Optional[float] = None             # monotonic time of the last good runtime read
         self._confirm_tasks: Dict[str, "asyncio.Task"] = {}   # setting -> its pending confirmation
+        self._last_written: Dict[str, Any] = {}               # setting -> the last write that succeeded
 
         self.mqtt_broker_ip = mqtt_broker_ip
         self.mqtt_broker_port = mqtt_broker_port
@@ -774,12 +775,30 @@ class Goodwe_MQTT:
                 log.error(f'handle_set_message {self.serial_number} {setting_id} out of range {low}-{high}: {value}')
                 return
 
+        if setting_id in self._DECIMAL_SETTINGS and await self._holds(setting_id, value):
+            log.info(f'handle_set_message {self.serial_number} {setting_id}={value} is already set, not written')
+            await self._publish_state(setting_id, requested_id, value)
+            return
+        self._last_written.pop(setting_id, None)
         success = await self.write_setting(inverter_setting_id, value)
         if success:
+            self._last_written[setting_id] = value
             if setting_id in ('ems_mode', 'ems_power_limit_watts'):
                 await self.publish_setting_state(setting_id, requested_id)   # their combined state topic
             else:
                 await self.confirm_setting_state(setting_id, requested_id, value)
+
+    async def _holds(self, setting_id: str, value: Any) -> bool:
+        """True when the inverter already holds `value`, so a write would only wear the flash the setting is saved
+        to. A register can read the previous value for minutes after a write, so the reading is trusted only when
+        the last write since the start succeeded with the same value."""
+        if self._last_written.get(setting_id) != value:
+            return False
+        try:
+            return self._matches(await self.inverter.read_setting(self._INVERTER_SETTING_ALIAS[setting_id]), value)
+        except Exception as e:
+            log.warning(f'{setting_id} {self.serial_number} read before writing failed: {e}')
+            return False
 
     @staticmethod
     def _matches(read_back: Any, written: Any) -> bool:
