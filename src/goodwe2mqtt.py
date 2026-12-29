@@ -330,7 +330,8 @@ class Goodwe_MQTT:
         self.ha_discovery_prefix = ha_discovery_prefix
         self.last_read_ok: Optional[float] = None             # monotonic time of the last good runtime read
         self._confirm_tasks: Dict[str, "asyncio.Task"] = {}   # setting -> its pending confirmation
-        self._last_written: Dict[str, Any] = {}               # setting -> the last write that succeeded
+        self._last_written: Dict[str, bytes] = {}             # setting -> its registers as last written with success
+        self._always_write = False                            # True while General is being set
 
         self.mqtt_broker_ip = mqtt_broker_ip
         self.mqtt_broker_port = mqtt_broker_port
@@ -462,6 +463,50 @@ class Goodwe_MQTT:
                 log.error(f'heartbeat_task {self.serial_number} error: {e}. Retrying in 10s...')
                 await asyncio.sleep(10)
 
+    def _read_before_write(self, inverter: Any) -> None:
+        """Makes every setting write of this inverter, the library's own mode switches included, read the registers
+        first and skip a value they already hold: work mode, Eco groups and limits are saved to flash. General is
+        always written in full, because it is also what clears a bad state."""
+        write, set_mode = inverter.write_setting, inverter.set_operation_mode
+
+        async def write_setting(setting_id: str, value: Any) -> bool:
+            """False when the inverter already held the value and nothing was written."""
+            wanted, held = await self._registers(inverter, setting_id, value)
+            # A register can read the previous value for minutes after a write, so a reading is trusted only when
+            # the last write since the start succeeded with the same value.
+            if (not self._always_write and wanted is not None and wanted == held
+                    and self._last_written.get(setting_id) == wanted):
+                log.info(f'write_setting {self.serial_number} {setting_id} is already set, not written')
+                return False
+            self._last_written.pop(setting_id, None)
+            await write(setting_id, value)
+            if wanted is not None:
+                self._last_written[setting_id] = wanted
+            return True
+
+        async def set_operation_mode(operation_mode: OperationMode, *args: Any, **kwargs: Any) -> None:
+            self._always_write = operation_mode == OperationMode.GENERAL
+            try:
+                await set_mode(operation_mode, *args, **kwargs)
+            finally:
+                self._always_write = False
+
+        inverter.write_setting, inverter.set_operation_mode = write_setting, set_operation_mode
+
+    async def _registers(self, inverter: Any, setting_id: str, value: Any) -> tuple[Optional[bytes], Optional[bytes]]:
+        """(what `value` would put into the setting's registers, what they hold now); (None, None) when unknown."""
+        try:
+            setting = inverter._settings[setting_id]
+            count = (setting.size_ + 1) // 2
+            response = await inverter._read_from_socket(inverter._read_command(setting.offset, count))
+            held = bytes(response.response_data()[:2 * count])
+            # a one-byte setting shares its register with another one, which the write keeps
+            wanted = setting.encode_value(value, held) if setting.size_ == 1 else setting.encode_value(value)
+            return bytes(wanted), held
+        except Exception as e:
+            log.warning(f'write_setting {self.serial_number} {setting_id}: reading before the write failed: {e}')
+            return None, None
+
     async def connect_inverter(self) -> Optional[Any]:
         """Connects to the GoodWe inverter.
 
@@ -481,6 +526,7 @@ class Goodwe_MQTT:
                 timeout=t["timeout"], retries=t["retries"],
             )
             self.inverter.set_keep_alive(t["keep_alive"])
+            self._read_before_write(self.inverter)
             connection_time = time.time() - start_time
             log.info(f'Connected to inverter {self.serial_number} in {connection_time} seconds')
             return self.inverter
@@ -701,8 +747,8 @@ class Goodwe_MQTT:
         for attempt in range(1, retries + 1):
             log.info(f'write_setting {self.serial_number} attempt {attempt}/{retries}: {setting_id}={value}')
             try:
-                await self.inverter.write_setting(setting_id, value)
-                log.info(f'write_setting {self.serial_number} success: {setting_id}={value}')
+                if await self.inverter.write_setting(setting_id, value) is not False:
+                    log.info(f'write_setting {self.serial_number} success: {setting_id}={value}')
                 return True
             except Exception as e:
                 log.error(f'write_setting {self.serial_number} attempt {attempt} failed: {e}')
@@ -775,30 +821,12 @@ class Goodwe_MQTT:
                 log.error(f'handle_set_message {self.serial_number} {setting_id} out of range {low}-{high}: {value}')
                 return
 
-        if setting_id in self._DECIMAL_SETTINGS and await self._holds(setting_id, value):
-            log.info(f'handle_set_message {self.serial_number} {setting_id}={value} is already set, not written')
-            await self._publish_state(setting_id, requested_id, value)
-            return
-        self._last_written.pop(setting_id, None)
         success = await self.write_setting(inverter_setting_id, value)
         if success:
-            self._last_written[setting_id] = value
             if setting_id in ('ems_mode', 'ems_power_limit_watts'):
                 await self.publish_setting_state(setting_id, requested_id)   # their combined state topic
             else:
                 await self.confirm_setting_state(setting_id, requested_id, value)
-
-    async def _holds(self, setting_id: str, value: Any) -> bool:
-        """True when the inverter already holds `value`, so a write would only wear the flash the setting is saved
-        to. A register can read the previous value for minutes after a write, so the reading is trusted only when
-        the last write since the start succeeded with the same value."""
-        if self._last_written.get(setting_id) != value:
-            return False
-        try:
-            return self._matches(await self.inverter.read_setting(self._INVERTER_SETTING_ALIAS[setting_id]), value)
-        except Exception as e:
-            log.warning(f'{setting_id} {self.serial_number} read before writing failed: {e}')
-            return False
 
     @staticmethod
     def _matches(read_back: Any, written: Any) -> bool:
